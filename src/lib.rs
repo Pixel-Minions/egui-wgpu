@@ -125,6 +125,10 @@ pub struct RenderState {
     /// The target texture format used for presenting to the window.
     pub target_format: wgpu::TextureFormat,
 
+    /// The colour space the window's surface is configured with (recon's fork):
+    /// [`wgpu::SurfaceColorSpace::Auto`] unless [`WgpuConfiguration::surface_format`] chose.
+    pub target_color_space: wgpu::SurfaceColorSpace,
+
     /// Egui renderer responsible for drawing the UI.
     pub renderer: Arc<RwLock<Renderer>>,
 }
@@ -268,8 +272,32 @@ impl RenderState {
                 |s| s.get_capabilities(&adapter).formats,
             )
         };
-        let target_format = crate::preferred_framebuffer_format(&surface_formats)?;
+        // recon's fork: the application may choose the surface's format and colour space
+        // (a 10-bit or an HDR surface); egui's own choice is the 8-bit one.
+        let chosen = compatible_surface.and_then(|surface| {
+            config
+                .surface_format
+                .as_ref()
+                .and_then(|choose| choose(surface, &adapter))
+        });
+        let (target_format, target_color_space) = match chosen {
+            Some(chosen) => chosen,
+            None => (
+                crate::preferred_framebuffer_format(&surface_formats)?,
+                wgpu::SurfaceColorSpace::Auto,
+            ),
+        };
 
+        // recon's fork: egui's dither is a step of an 8-bit target wide, which is noise of
+        // four steps on a 10-bit one and of no use to a float one.
+        let options = RendererOptions {
+            dithering: options.dithering
+                && !matches!(
+                    target_format,
+                    wgpu::TextureFormat::Rgb10a2Unorm | wgpu::TextureFormat::Rgba16Float
+                ),
+            ..options
+        };
         let renderer = Renderer::new(&device, target_format, options);
 
         // On wasm, depending on feature flags, wgpu objects may or may not implement sync.
@@ -283,6 +311,7 @@ impl RenderState {
             device,
             queue,
             target_format,
+            target_color_space,
             renderer: Arc::new(RwLock::new(renderer)),
         })
     }
@@ -339,7 +368,30 @@ pub struct WgpuConfiguration {
     /// in that case either.
     pub on_surface_status:
         Arc<dyn Fn(&wgpu::CurrentSurfaceTexture) -> SurfaceErrorAction + Send + Sync>,
+
+    /// Chooses the format and the colour space of the window's surface (recon's fork).
+    ///
+    /// Called once, with the first window's surface and the adapter chosen, before the
+    /// renderer is made. `None`, from the field or from the call, keeps egui's own choice:
+    /// the first 8-bit format the surface offers, in wgpu's default colour space.
+    ///
+    /// What is returned must be one of the surface's
+    /// [`wgpu::SurfaceCapabilities::format_capabilities`], or configuring the surface fails.
+    /// egui writes its sRGB-encoded colours as they are to a format that is not `*Srgb`, so
+    /// the interface is right only in a colour space that takes sRGB-encoded values.
+    pub surface_format: Option<SurfaceFormatChooser>,
 }
+
+/// What [`WgpuConfiguration::surface_format`] holds: given the window's surface and the
+/// adapter, the format and the colour space to configure it with.
+pub type SurfaceFormatChooser = Arc<
+    dyn Fn(
+            &wgpu::Surface<'static>,
+            &wgpu::Adapter,
+        ) -> Option<(wgpu::TextureFormat, wgpu::SurfaceColorSpace)>
+        + Send
+        + Sync,
+>;
 
 // Compile-time check that `WgpuConfiguration` is `Send + Sync`.
 // Deliberately not a `#[test]`: tests never run on wasm, but `cargo check` does.
@@ -363,6 +415,7 @@ impl core::fmt::Debug for WgpuConfiguration {
             surface,
             wgpu_setup,
             on_surface_status: _,
+            surface_format: _,
         } = self;
         f.debug_struct("WgpuConfiguration")
             .field("surface", &surface)
@@ -410,6 +463,7 @@ impl Default for WgpuConfiguration {
                     SurfaceErrorAction::SkipFrame
                 }
             }),
+            surface_format: None,
         }
     }
 }
