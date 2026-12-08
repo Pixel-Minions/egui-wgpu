@@ -37,6 +37,8 @@ pub struct Painter {
     // Per viewport/window:
     depth_texture_view: ViewportIdMap<wgpu::TextureView>,
     msaa_texture_view: ViewportIdMap<wgpu::TextureView>,
+    // recon's fork: the layer egui is drawn into, when `RenderState::layered`.
+    layer_texture: ViewportIdMap<wgpu::Texture>,
     surfaces: ViewportIdMap<SurfaceState>,
 }
 
@@ -74,6 +76,7 @@ impl Painter {
             depth_texture_view: Default::default(),
             surfaces: Default::default(),
             msaa_texture_view: Default::default(),
+            layer_texture: Default::default(),
         }
     }
 
@@ -133,12 +136,13 @@ impl Painter {
 
         let mut surf_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format: render_state.target_format,
-            // recon's fork: the colour space chosen with the format.
+            // recon's fork: the surface's own format, which is not egui's when it is drawn
+            // into a layer, and the colour space chosen with it.
+            format: render_state.surface_format,
             color_space: render_state.target_color_space,
             present_mode,
             alpha_mode: surface_state.alpha_mode,
-            view_formats: vec![render_state.target_format],
+            view_formats: vec![render_state.surface_format],
             ..surface_state
                 .surface
                 .get_default_config(&render_state.adapter, width, height)
@@ -407,6 +411,32 @@ impl Painter {
                     .create_view(&wgpu::TextureViewDescriptor::default()),
             );
         }
+
+        // recon's fork: the layer egui is drawn into, the window's size, which the
+        // presenter reads. With MSAA it is the resolve target of the texture above.
+        if let Some(render_state) = self.render_state.as_ref().filter(|rs| rs.layered) {
+            let texture_format = render_state.target_format;
+            self.layer_texture.insert(
+                viewport_id,
+                render_state
+                    .device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: Some("egui_layer_texture"),
+                        size: wgpu::Extent3d {
+                            width,
+                            height,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: texture_format,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[texture_format],
+                    }),
+            );
+        }
     }
 
     /// Handles changes of the resizing state.
@@ -635,7 +665,12 @@ impl Painter {
             }
         };
 
+        // recon's fork: egui is drawn into a layer, which the presenter lays onto the surface.
+        let layered = render_state.layered;
+
         let mut capture_buffer = None;
+        // recon's fork: what egui was drawn into, when it is a layer, for the presenter.
+        let mut layer_view = None;
         {
             let renderer = render_state.renderer.read();
 
@@ -656,6 +691,13 @@ impl Painter {
                         render_state.target_format,
                     ),
                 };
+                // recon's fork: when layered, the capture is drawn as the layer is and is
+                // this frame's layer: a capture of egui alone, not of what the presenter draws.
+                let format = if layered {
+                    render_state.target_format
+                } else {
+                    format
+                };
                 if size.width == 0 || size.height == 0 {
                     log::warn!("Cannot capture a screenshot of a zero-sized surface");
                     return vsync_sec;
@@ -667,6 +709,13 @@ impl Painter {
                 capture_state.update(&render_state.device, size);
 
                 &capture_state.texture
+            } else if layered {
+                // recon's fork: the layer, made with the surface's size.
+                let Some(layer_texture) = self.layer_texture.get(&viewport_id) else {
+                    log::warn!("No layer to draw egui into for {viewport_id:?}; skipping a frame");
+                    return vsync_sec;
+                };
+                layer_texture
             } else if let Some(output_frame) = &output_frame {
                 &output_frame.texture
             } else {
@@ -682,6 +731,9 @@ impl Painter {
                 .map_or((&target_view, None), |texture_view| {
                     (texture_view, Some(&target_view))
                 });
+
+            // recon's fork: a layer starts as nothing, whatever the clear colour.
+            let clear_color = if layered { [0.0; 4] } else { clear_color };
 
             let render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("egui_render"),
@@ -743,10 +795,39 @@ impl Painter {
             if capture && let Some(capture_state) = &mut self.screen_capture_state {
                 capture_buffer = Some(capture_state.copy_textures(
                     &render_state.device,
-                    output_frame.as_ref(),
+                    // recon's fork: when layered, the presenter draws the surface.
+                    output_frame.as_ref().filter(|_| !layered),
                     &mut encoder,
                 ));
             }
+
+            if layered {
+                layer_view = Some(target_view);
+            }
+        }
+
+        // recon's fork: the presenter draws the surface from egui's layer, after egui's pass
+        // and outside the renderer's lock.
+        if let Some(layer_view) = &layer_view
+            && let Some(output_frame) = &output_frame
+            && let Some(presenter) = &self.config.presenter
+        {
+            profiling::scope!("presenter");
+            let surface_view = output_frame
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            presenter(crate::Present {
+                device: &render_state.device,
+                queue: &render_state.queue,
+                encoder: &mut encoder,
+                layer: layer_view,
+                surface: &surface_view,
+                surface_format: render_state.surface_format,
+                color_space: render_state.target_color_space,
+                size_in_pixels: screen_descriptor.size_in_pixels,
+                pixels_per_point,
+                viewport_id,
+            });
         }
 
         let encoded = {
@@ -803,6 +884,8 @@ impl Painter {
         self.depth_texture_view
             .retain(|id, _| active_viewports.contains(id));
         self.msaa_texture_view
+            .retain(|id, _| active_viewports.contains(id));
+        self.layer_texture
             .retain(|id, _| active_viewports.contains(id));
     }
 

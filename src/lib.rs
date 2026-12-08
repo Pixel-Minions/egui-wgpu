@@ -123,11 +123,24 @@ pub struct RenderState {
     pub queue: wgpu::Queue,
 
     /// The target texture format used for presenting to the window.
+    ///
+    /// What egui's renderer, and every pipeline drawn in egui's render pass, is built for:
+    /// in recon's fork, the layer's format when egui is drawn into a layer
+    /// ([`Self::layered`]), else the surface's.
     pub target_format: wgpu::TextureFormat,
+
+    /// The format the window's surface is configured with (recon's fork): equal to
+    /// [`Self::target_format`] unless egui is drawn into a layer.
+    pub surface_format: wgpu::TextureFormat,
 
     /// The colour space the window's surface is configured with (recon's fork):
     /// [`wgpu::SurfaceColorSpace::Auto`] unless [`WgpuConfiguration::surface_format`] chose.
     pub target_color_space: wgpu::SurfaceColorSpace,
+
+    /// Whether egui is drawn into a layer of [`Self::target_format`], cleared to transparent,
+    /// which the application's presenter lays onto the surface (recon's fork): what
+    /// [`SurfaceChoice::layer`] asks, when a presenter is given.
+    pub layered: bool,
 
     /// Egui renderer responsible for drawing the UI.
     pub renderer: Arc<RwLock<Renderer>>,
@@ -280,22 +293,26 @@ impl RenderState {
                 .as_ref()
                 .and_then(|choose| choose(surface, &adapter))
         });
-        let (target_format, target_color_space) = match chosen {
+        let chosen = match chosen {
             Some(chosen) => chosen,
-            None => (
-                crate::preferred_framebuffer_format(&surface_formats)?,
-                wgpu::SurfaceColorSpace::Auto,
-            ),
+            None => SurfaceChoice {
+                format: crate::preferred_framebuffer_format(&surface_formats)?,
+                color_space: wgpu::SurfaceColorSpace::Auto,
+                layer: None,
+            },
         };
+        // recon's fork: egui is drawn into a layer only when someone lays it onto the surface.
+        #[cfg(feature = "winit")]
+        let presenter_given = config.presenter.is_some();
+        #[cfg(not(feature = "winit"))]
+        let presenter_given = false;
+        let layer = layer_drawn(chosen.layer, presenter_given);
+        let surface_format = chosen.format;
+        let target_format = layer.unwrap_or(surface_format);
+        let target_color_space = chosen.color_space;
 
-        // recon's fork: egui's dither is a step of an 8-bit target wide, which is noise of
-        // four steps on a 10-bit one and of no use to a float one.
         let options = RendererOptions {
-            dithering: options.dithering
-                && !matches!(
-                    target_format,
-                    wgpu::TextureFormat::Rgb10a2Unorm | wgpu::TextureFormat::Rgba16Float
-                ),
+            dithering: dithers(options.dithering, target_format, layer.is_some()),
             ..options
         };
         let renderer = Renderer::new(&device, target_format, options);
@@ -311,10 +328,41 @@ impl RenderState {
             device,
             queue,
             target_format,
+            surface_format,
             target_color_space,
+            layered: layer.is_some(),
             renderer: Arc::new(RwLock::new(renderer)),
         })
     }
+}
+
+/// The layer egui is drawn into (recon's fork): the one `asked` of the surface's choice, when
+/// a presenter is given to lay it onto the surface. Asked with none, it is an error, said
+/// here (once: the render state is made once), and egui is drawn onto the surface itself.
+fn layer_drawn(
+    asked: Option<wgpu::TextureFormat>,
+    presenter_given: bool,
+) -> Option<wgpu::TextureFormat> {
+    if asked.is_some() && !presenter_given {
+        log::error!(
+            "A layer was asked for the interface, and no presenter was given to lay it onto the surface: egui is drawn onto the surface"
+        );
+        return None;
+    }
+    asked
+}
+
+/// Whether egui's renderer dithers (recon's fork): as `asked`, except that egui's dither is a
+/// step of an 8-bit target wide, which is noise of four steps on a 10-bit one and of no use
+/// to a float one; and that in a layer it moves the colour and not the alpha, so it could
+/// leave a premultiplied colour above its alpha.
+fn dithers(asked: bool, target_format: wgpu::TextureFormat, layered: bool) -> bool {
+    asked
+        && !layered
+        && !matches!(
+            target_format,
+            wgpu::TextureFormat::Rgb10a2Unorm | wgpu::TextureFormat::Rgba16Float
+        )
 }
 
 fn describe_adapters(adapters: &[wgpu::Adapter]) -> String {
@@ -378,20 +426,84 @@ pub struct WgpuConfiguration {
     /// What is returned must be one of the surface's
     /// [`wgpu::SurfaceCapabilities::format_capabilities`], or configuring the surface fails.
     /// egui writes its sRGB-encoded colours as they are to a format that is not `*Srgb`, so
-    /// the interface is right only in a colour space that takes sRGB-encoded values.
+    /// the interface is right only in a colour space that takes sRGB-encoded values, unless
+    /// it is drawn into a layer ([`SurfaceChoice::layer`]).
     pub surface_format: Option<SurfaceFormatChooser>,
+
+    /// Draws each frame of a surface whose choice asks for a layer (recon's fork).
+    ///
+    /// When [`SurfaceChoice::layer`] is given and so is this, egui is drawn into a layer of
+    /// that format, the size of the window, cleared to transparent whatever the clear colour
+    /// (so its colours are premultiplied by its alpha), with egui's dither off; then this is
+    /// called once, in the same command encoder, to draw the surface from the layer. A layer
+    /// asked with no presenter is an error, logged once, and egui is drawn onto the surface.
+    ///
+    /// A screenshot taken while layered (egui's `ViewportCommand::Screenshot`) is of the
+    /// layer alone: what the presenter draws is not in it.
+    #[cfg(feature = "winit")]
+    pub presenter: Option<Presenter>,
+}
+
+/// What [`WgpuConfiguration::surface_format`] chooses for the window's surface (recon's fork).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SurfaceChoice {
+    /// The surface's format.
+    pub format: wgpu::TextureFormat,
+
+    /// The surface's colour space.
+    pub color_space: wgpu::SurfaceColorSpace,
+
+    /// The format of a layer egui is drawn into instead of the surface, for
+    /// [`WgpuConfiguration::presenter`] to lay onto it; `None` draws egui onto the surface.
+    /// It must be a format egui can render to with blending, such as
+    /// [`wgpu::TextureFormat::Rgba8Unorm`].
+    pub layer: Option<wgpu::TextureFormat>,
 }
 
 /// What [`WgpuConfiguration::surface_format`] holds: given the window's surface and the
-/// adapter, the format and the colour space to configure it with.
-pub type SurfaceFormatChooser = Arc<
-    dyn Fn(
-            &wgpu::Surface<'static>,
-            &wgpu::Adapter,
-        ) -> Option<(wgpu::TextureFormat, wgpu::SurfaceColorSpace)>
-        + Send
-        + Sync,
->;
+/// adapter, what to configure the surface with, and whether egui is drawn into a layer.
+pub type SurfaceFormatChooser =
+    Arc<dyn Fn(&wgpu::Surface<'static>, &wgpu::Adapter) -> Option<SurfaceChoice> + Send + Sync>;
+
+/// What [`WgpuConfiguration::presenter`] holds (recon's fork).
+#[cfg(feature = "winit")]
+pub type Presenter = Arc<dyn Fn(Present<'_>) + Send + Sync>;
+
+/// What a [`Presenter`] is given to draw one frame of a surface from egui's layer (recon's
+/// fork). egui's render pass has ended; the presenter begins its own on [`Self::surface`].
+#[cfg(feature = "winit")]
+pub struct Present<'a> {
+    /// The device.
+    pub device: &'a wgpu::Device,
+
+    /// The queue the frame is submitted to.
+    pub queue: &'a wgpu::Queue,
+
+    /// The frame's command encoder, with egui's pass recorded in it.
+    pub encoder: &'a mut wgpu::CommandEncoder,
+
+    /// The layer egui was drawn into: [`RenderState::target_format`], premultiplied, the
+    /// surface's size, made with `RENDER_ATTACHMENT | TEXTURE_BINDING`.
+    pub layer: &'a wgpu::TextureView,
+
+    /// The surface texture's view, to be drawn whole.
+    pub surface: &'a wgpu::TextureView,
+
+    /// The surface's format: [`RenderState::surface_format`].
+    pub surface_format: wgpu::TextureFormat,
+
+    /// The surface's colour space: [`RenderState::target_color_space`].
+    pub color_space: wgpu::SurfaceColorSpace,
+
+    /// The layer's and the surface's size in pixels.
+    pub size_in_pixels: [u32; 2],
+
+    /// The pixels a point the frame was drawn at.
+    pub pixels_per_point: f32,
+
+    /// The viewport whose window this is.
+    pub viewport_id: egui::ViewportId,
+}
 
 // Compile-time check that `WgpuConfiguration` is `Send + Sync`.
 // Deliberately not a `#[test]`: tests never run on wasm, but `cargo check` does.
@@ -416,6 +528,8 @@ impl core::fmt::Debug for WgpuConfiguration {
             wgpu_setup,
             on_surface_status: _,
             surface_format: _,
+            #[cfg(feature = "winit")]
+                presenter: _,
         } = self;
         f.debug_struct("WgpuConfiguration")
             .field("surface", &surface)
@@ -464,6 +578,8 @@ impl Default for WgpuConfiguration {
                 }
             }),
             surface_format: None,
+            #[cfg(feature = "winit")]
+            presenter: None,
         }
     }
 }
@@ -604,5 +720,31 @@ pub fn parse_vendor_id(vendor_id: u32) -> &'static str {
         wgpu::hal::auxil::db::nvidia::VENDOR => "NVIDIA",
         wgpu::hal::auxil::db::qualcomm::VENDOR => "Qualcomm",
         _ => "Unknown",
+    }
+}
+
+// recon's fork: what decides whether egui is drawn into a layer, and whether it dithers.
+#[cfg(test)]
+mod tests {
+    use super::{dithers, layer_drawn};
+    use wgpu::TextureFormat;
+
+    #[test]
+    fn a_layer_is_drawn_only_when_asked_and_a_presenter_lays_it() {
+        let layer = Some(TextureFormat::Rgba8Unorm);
+        assert_eq!(layer_drawn(layer, true), layer);
+        assert_eq!(layer_drawn(layer, false), None);
+        assert_eq!(layer_drawn(None, true), None);
+        assert_eq!(layer_drawn(None, false), None);
+    }
+
+    #[test]
+    fn egui_dithers_only_an_8_bit_target_drawn_onto_the_surface() {
+        assert!(dithers(true, TextureFormat::Bgra8Unorm, false));
+        assert!(dithers(true, TextureFormat::Rgba8Unorm, false));
+        assert!(!dithers(false, TextureFormat::Rgba8Unorm, false));
+        assert!(!dithers(true, TextureFormat::Rgba8Unorm, true));
+        assert!(!dithers(true, TextureFormat::Rgb10a2Unorm, false));
+        assert!(!dithers(true, TextureFormat::Rgba16Float, false));
     }
 }
