@@ -1,6 +1,6 @@
 # egui-wgpu, with the surface chosen by the application
 
-This is `egui-wgpu` 0.37.0 as published on crates.io, with four changes, for an application
+This is `egui-wgpu` 0.37.0 as published on crates.io, with five changes, for an application
 that draws its window in more than 8 bits a colour, or in HDR:
 
 - `WgpuConfiguration::surface_format`: a hook, given the window's surface and the adapter,
@@ -19,6 +19,10 @@ that draws its window in more than 8 bits a colour, or in HDR:
   `layered` says which it is. A layer asked with no presenter is an error, logged once, and
   egui is drawn onto the surface. With MSAA the layer is the resolve target. A screenshot
   taken while layered is of the layer alone. Not on the web.
+- `WgpuConfiguration::surface_watch`: a hook given each window's viewport, its surface and
+  the adapter once a frame, before the frame is drawn, so that the application can read what
+  the system says of the window's display while it is open (`Surface::display_hdr_info`).
+  The hook decides how often to ask; the fork asks nothing itself. Not on the web.
 
 Drawn onto the surface, egui writes its sRGB-encoded colours as they are to a format that is
 not `*Srgb`, so the interface is right only in a colour space that takes sRGB-encoded values;

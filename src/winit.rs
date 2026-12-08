@@ -582,6 +582,11 @@ impl Painter {
             return vsync_sec;
         };
 
+        // recon's fork: the application may read what the system says of the window's display.
+        if let Some(watch) = &self.config.surface_watch {
+            watch(viewport_id, &surface_state.surface, &render_state.adapter);
+        }
+
         let mut encoder =
             render_state
                 .device

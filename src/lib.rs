@@ -442,6 +442,15 @@ pub struct WgpuConfiguration {
     /// layer alone: what the presenter draws is not in it.
     #[cfg(feature = "winit")]
     pub presenter: Option<Presenter>,
+
+    /// Given each window's surface and the adapter once a frame, before the frame is drawn
+    /// (recon's fork), so that the application can read what the system says of the window's
+    /// display while it is open ([`wgpu::Surface::display_hdr_info`]): the window may move to
+    /// another monitor, and the system's HDR may be switched. It is called on every frame
+    /// drawn, so it is the application's to keep it cheap: to decide quickly whether to ask
+    /// the system, and how often.
+    #[cfg(feature = "winit")]
+    pub surface_watch: Option<SurfaceWatch>,
 }
 
 /// What [`WgpuConfiguration::surface_format`] chooses for the window's surface (recon's fork).
@@ -468,6 +477,12 @@ pub type SurfaceFormatChooser =
 /// What [`WgpuConfiguration::presenter`] holds (recon's fork).
 #[cfg(feature = "winit")]
 pub type Presenter = Arc<dyn Fn(Present<'_>) + Send + Sync>;
+
+/// What [`WgpuConfiguration::surface_watch`] holds (recon's fork): given the viewport whose
+/// window is about to be drawn, its surface and the adapter.
+#[cfg(feature = "winit")]
+pub type SurfaceWatch =
+    Arc<dyn Fn(egui::ViewportId, &wgpu::Surface<'static>, &wgpu::Adapter) + Send + Sync>;
 
 /// What a [`Presenter`] is given to draw one frame of a surface from egui's layer (recon's
 /// fork). egui's render pass has ended; the presenter begins its own on [`Self::surface`].
@@ -530,6 +545,8 @@ impl core::fmt::Debug for WgpuConfiguration {
             surface_format: _,
             #[cfg(feature = "winit")]
                 presenter: _,
+            #[cfg(feature = "winit")]
+                surface_watch: _,
         } = self;
         f.debug_struct("WgpuConfiguration")
             .field("surface", &surface)
@@ -580,6 +597,8 @@ impl Default for WgpuConfiguration {
             surface_format: None,
             #[cfg(feature = "winit")]
             presenter: None,
+            #[cfg(feature = "winit")]
+            surface_watch: None,
         }
     }
 }
